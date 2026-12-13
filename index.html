@@ -854,7 +854,7 @@ $('msg').classList.add('hide');
 const PEEROPTS = { host: 'peerserver-fr27.onrender.com', port: 443, path: '/peerjs', secure: true };
 const ROOM = 'gilla_ape_test-' + (new URLSearchParams(location.search).get('room') || 'public').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12);
 const MAX_PLAYERS = 10, remotes = new Map();
-let peer = null, isHost = false, conns = new Set(), sendT = 0, lobby = 0, linkTimer = 0;
+let peer = null, isHost = false, conns = new Set(), sendT = 0, lobby = 0, linkTimer = 0, aloneT = 0;
 const roomId = () => lobby ? ROOM + '-' + (lobby + 1) : ROOM;
 const netInfo = document.createElement('div');
 netInfo.style.cssText = 'position:fixed;left:12px;top:10px;font-size:13px;text-shadow:0 1px 2px #000;z-index:4';
@@ -997,6 +997,8 @@ function netTick(dt, head, hands) {
     r.ape.drive(r.head, r.q, r.hands, dt);
   }
   if (peer) status((conns.size || (isHost && peer.open) ? 'Online' : 'Connecting...') + (lobby ? ' (lobby ' + (lobby + 1) + ')' : '') + ' · ' + (remotes.size + 1) + ' player' + (remotes.size ? 's' : ''));
+  if (!(lobby && isHost && peer?.open && !conns.size)) aloneT = now; else aloneT ||= now;
+  if (now - aloneT > 30000) { aloneT = now; lobby = 0; rejoin(peer); }   // alone in a spare lobby: go back and look in the first one
   sendT -= dt; if (sendT > 0) return; sendT = 1 / 20;
   const pack = (v, q) => [...v.toArray(), ...q.toArray()];
   const msg = { c: ape.color, v: renderer.xr.isPresenting, h: pack(head, headQ), l: pack(hands[0].pos, hands[0].quat), r: pack(hands[1].pos, hands[1].quat) };
