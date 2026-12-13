@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Gilla ape walk test</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d10; overflow: hidden; font-family: ui-monospace, Menlo, Consolas, monospace; color: #dfe6ee; }
+  canvas { display: block; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; background: #0b0d10; font-size: 15px; line-height: 1.6; white-space: pre-line; z-index: 5; }
+  #msg.hide { display: none; }
+  #help { position: fixed; left: 12px; bottom: 10px; font-size: 12px; line-height: 1.5; opacity: .75; pointer-events: none; text-shadow: 0 1px 2px #000; }
+</style>
+<script src="config.js" onerror="void 0"></script>
+</head>
+<body>
+<div id="msg">Loading ape…</div>
+<div id="help">WASD walk · Shift run · Space jump (twice in the air) · mouse look (click to capture) · V first/third person · wheel zoom · C colour · hold Q talk · hold E scream</div>
+<script type="module">
+// ---------------------------------------------------------------------------------------------------------------
+// three: your own ./vendor copy first, a CDN copy if that file isn't there
+// ---------------------------------------------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const say = t => { $('msg').textContent = t; $('msg').classList.remove('hide'); };
+let THREE;
+for (const u of ['./vendor/three.module.js', 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js']) {
+  try { THREE = await import(u); break; } catch (e) { console.warn('three not at', u); }
+}
+if (!THREE) { say('Could not load three.js.\nPut three.module.js in ./vendor/ or check your connection.'); throw new Error('no three'); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// assets: ?assets=<url>, config.js's GILLA_ASSET_BASE, ./assets/, then the pages.dev copy. First one with ape.json wins.
+// ---------------------------------------------------------------------------------------------------------------
+const norm = s => String(s).replace(/\/?$/, '/');
+const bases = [new URLSearchParams(location.search).get('assets'), window.GILLA_ASSET_BASE, 'assets/', 'https://gillawebxr.pages.dev/assets/'].filter(Boolean).map(norm);
+let ASSET_BASE = null, APE = null;
+async function getRetry(path, kind, tries = 3) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(ASSET_BASE + path);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return kind === 'json' ? await r.json() : await r.arrayBuffer();
+    } catch (e) { last = e; await new Promise(r => setTimeout(r, 400 * (i + 1))); }
+  }
+  throw last;
+}
+async function findAssets() {
+  for (const b of [...new Set(bases)]) {
+    try { const r = await fetch(b + 'ape.json'); if (r.ok) { ASSET_BASE = b; return await r.json(); } } catch { }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// renderer / scene
+// ---------------------------------------------------------------------------------------------------------------
+const V3 = THREE.Vector3, Q = THREE.Quaternion;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fb8c9);
+scene.fog = new THREE.Fog(0x9fb8c9, 25, 90);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.03, 200);
+const MIRROR_ONLY = 5, APE_LAYER = 4;     // same layers as the game: the head goes on a layer the camera can't see in first person
+camera.layers.enable(APE_LAYER);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// the flat plane: a big floor with a grid so you can see yourself moving
+{
+  const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('2d');
+  g.fillStyle = '#6c7f6a'; g.fillRect(0, 0, 256, 256);
+  g.fillStyle = '#74887158'; g.fillRect(0, 0, 128, 128); g.fillRect(128, 128, 128, 128);
+  g.strokeStyle = '#4f604d'; g.lineWidth = 3; g.strokeRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(200, 200); t.anisotropy = 8;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshBasicMaterial({ map: t }));
+  floor.rotation.x = -Math.PI / 2; scene.add(floor);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the ape: ported from game.js (loadApe, Ape, solveTwoBone and the helpers they use), minus gore / cosmetics / wounds
+// ---------------------------------------------------------------------------------------------------------------
+const texLoader = new THREE.TextureLoader();
+const matcap = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(50, 42, 6, 64, 64, 66); gr.addColorStop(0, '#ffffff'); gr.addColorStop(0.55, '#c4c4c4'); gr.addColorStop(1, '#4a4a4a');
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const HIDDEN_MAT = new THREE.MeshBasicMaterial({ visible: false });
+
+async function loadApe(json) {
+  const buf = await getRetry('ape.bin', 'buf');
+  const geos = json.parts.map(p => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(buf, p.pos, p.count * 3), 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(buf, p.nrm, p.count * 3), 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(buf, p.uv, p.count * 2), 2));
+    g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(buf, p.skinJ, p.count * 4), 4));
+    g.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array(buf, p.skinW, p.count * 4), 4));
+    const total = p.subs.reduce((a, s) => a + s.count, 0), idx = new Uint16Array(total); let o = 0;
+    p.subs.forEach((s, i) => { idx.set(new Uint16Array(buf, s.idx, s.count), o); g.addGroup(o, s.count, i); o += s.count; });
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const names = Object.keys(p.shapes);
+    if (names.length) {
+      g.morphAttributes.position = names.map(n => { const a = new THREE.BufferAttribute(new Float32Array(buf, p.shapes[n], p.count * 3), 3); a.name = n; return a; });
+      g.morphTargetsRelative = true;
+    }
+    g.computeBoundingSphere();
+    return g;
+  });
+  APE = { json, geos };
+}
+const apeTexCache = new Map();
+function apeTex(url) {
+  if (!apeTexCache.has(url)) { const t = texLoader.load(ASSET_BASE + url); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; apeTexCache.set(url, t); }
+  return apeTexCache.get(url);
+}
+function furMaterial(hex, url) {   // ApeColor: rgb * lerp(1, fur colour, tint mask alpha)
+  const m = new THREE.MeshMatcapMaterial({ matcap, map: url ? apeTex(url) : null });
+  m.userData.fur = { value: new THREE.Color(hex) };
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uFur = m.userData.fur;
+    sh.fragmentShader = 'uniform vec3 uFur;\n' + sh.fragmentShader.replace('#include <map_fragment>',
+      '#ifdef USE_MAP\n vec4 sampledDiffuseColor = texture2D( map, vMapUv );\n diffuseColor.rgb *= sampledDiffuseColor.rgb * mix( vec3( 1.0 ), uFur, sampledDiffuseColor.a );\n#endif');
+  };
+  return m;
+}
+const eyeMats = new Map();
+function eyeMaterial(url) { if (!eyeMats.has(url)) eyeMats.set(url, new THREE.MeshMatcapMaterial({ matcap, map: url ? apeTex(url) : null })); return eyeMats.get(url); }
+
+const clock = { t: 0 };
+const UP = new V3(0, 1, 0);
+const wp = o => o.getWorldPosition(new V3()), wq = o => o.getWorldQuaternion(new Q());
+function setWQ(o, q) { o.quaternion.copy(wq(o.parent).invert().multiply(q)); o.updateMatrixWorld(true); }
+function setWP(o, p) { o.parent.updateWorldMatrix(true, false); o.position.copy(o.parent.worldToLocal(p.clone())); o.updateMatrixWorld(true); }
+const lookRot = (f, u) => new Q().setFromRotationMatrix(new THREE.Matrix4().lookAt(new V3(), f, u));
+const fromTo = (a, b) => new Q().setFromUnitVectors(a.clone().normalize(), b.clone().normalize());
+const axisAngle = (axis, rad) => new Q().setFromAxisAngle(axis, rad);
+function signedAngle(a, b, axis) { const an = a.angleTo(b); return new V3().crossVectors(a, b).dot(axis) < 0 ? -an : an; }
+function deltaAngle(a, b) { let d = (b - a) % (2 * Math.PI); if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI; return d; }
+const twistAngle = (q, axis) => deltaAngle(0, 2 * Math.atan2(q.x * axis.x + q.y * axis.y + q.z * axis.z, q.w));
+function unwrapA(angle, last) { const v = deltaAngle(last, angle) + last; return v > 4.3633 ? v - 2 * Math.PI : v < -4.3633 ? v + 2 * Math.PI : v; }
+function scaleAlong(s, axis, k) { const r = s.clone(); if (axis === 1) r.y *= k; else if (axis === 0) r.x *= k; else r.z *= k; return r; }
+function dominantAxis(v) { const ax = Math.abs(v.x), ay = Math.abs(v.y), az = Math.abs(v.z); return ay > ax && ay >= az ? 1 : ax < az ? 2 : 0; }
+const slerpDir = (a, b, t) => a.clone().applyQuaternion(new Q().slerp(fromTo(a, b), t)).normalize();
+const moveTowards = (a, b, d) => Math.abs(b - a) <= d ? b : a + Math.sign(b - a) * d;
+const noise1 = (x, s) => 0.5 + 0.25 * Math.sin(x * 1.7 + s) + 0.25 * Math.sin(x * 2.9 + s * 1.3);
+function solveTwoBone(upper, lower, end, target, pole) {   // ApeAvatarDriver.SolveTwoBone
+  const a = wp(upper), l = wp(lower), e = wp(end);
+  const upperLen = a.distanceTo(l), lowerLen = l.distanceTo(e);
+  const toTarget = target.clone().sub(a); if (toTarget.lengthSq() < 1e-8) return;
+  const d = THREE.MathUtils.clamp(toTarget.length(), 0.02, (upperLen + lowerLen) * 0.999);
+  const dir = toTarget.normalize();
+  const toEnd = e.clone().sub(a); if (toEnd.lengthSq() < 1e-8) return;
+  setWQ(upper, fromTo(toEnd, dir).multiply(wq(upper)));
+  const poleP = pole.clone().sub(a).projectOnPlane(dir), bendP = wp(lower).sub(a).projectOnPlane(dir);
+  if (poleP.lengthSq() > 1e-6) {
+    if (bendP.lengthSq() > 1e-6) setWQ(upper, axisAngle(dir, signedAngle(bendP, poleP, dir)).multiply(wq(upper)));
+    const cos = (upperLen * upperLen + d * d - lowerLen * lowerLen) / (upperLen * 2 * d);
+    const bendAxis = new V3().crossVectors(dir, poleP.normalize());
+    if (bendAxis.lengthSq() > 1e-8) setWQ(upper, axisAngle(bendAxis.normalize(), Math.acos(THREE.MathUtils.clamp(cos, -1, 1))).multiply(wq(upper)));
+  }
+  const cur = wp(end).sub(wp(lower));
+  if (cur.lengthSq() > 1e-8) { const want = target.clone().sub(wp(lower)); if (want.lengthSq() > 1e-8) setWQ(lower, fromTo(cur, want).multiply(wq(lower))); }
+}
+class Ape {
+  constructor(color, opts = {}) {
+    const J = APE.json, F = J.fit;
+    this.root = new THREE.Group();
+    this.root.scale.setScalar(opts.scale || 1);
+    this.bones = J.bones.map(b => { const o = new THREE.Bone(); o.name = b.name; o.position.fromArray(b.pos); o.quaternion.fromArray(b.quat); o.scale.fromArray(b.scale); return o; });
+    J.bones.forEach((b, i) => (b.parent >= 0 ? this.bones[b.parent] : this.root).add(this.bones[i]));
+    const B = n => this.bones.find(o => o.name === n);
+    const furUrl = J.parts.flatMap(p => p.subs).find(s => s.fur)?.map;
+    this.fur = furMaterial(color, furUrl);
+    this.meshes = J.parts.map((p, pi) => {
+      const m = new THREE.SkinnedMesh(APE.geos[pi], p.subs.map(s => s.flesh ? HIDDEN_MAT : s.fur ? this.fur : eyeMaterial(s.map)));
+      m.userData.part = p.name; m.userData.flesh = p.subs.map(s => !!s.flesh);
+      m.bind(new THREE.Skeleton(p.bones.map(i => this.bones[i]), p.bind.map(a => new THREE.Matrix4().fromArray(a))), new THREE.Matrix4());
+      m.frustumCulled = false;
+      m.userData.head = p.name === 'Gilla_Head';
+      m.layers.set(APE_LAYER);
+      this.bones[0].add(m);
+      return m;
+    });
+    this.head = B('head'); this.eyeL = B('eye_L'); this.eyeR = B('eye_R');
+    const arm = (s, sideX) => ({ upper: B('upperarm_' + s), lower: B('lowerarm_' + s), end: B('hand_' + s), index: B('index1_' + s), pinkie: B('pinkie1_' + s),
+      sideX, palmSide: s === 'L' ? 1 : -1, surface: new V3(...(s === 'L' ? F.palmSurfaceL : F.palmSurfaceR)) });
+    this.arms = [arm('L', -1), arm('R', 1)];
+    for (const a of this.arms) a.end.scale.multiplyScalar(F.handScale);
+    this.root.updateMatrixWorld(true);
+    // calibration in the rest pose, facing -Z (ApeAvatarDriver.Start / CalibrateHand)
+    const eyes = wp(this.eyeL).add(wp(this.eyeR)).multiplyScalar(0.5).add(new V3(0, 0, F.eyeBack * this.root.scale.x));
+    this.eyeHeight = eyes.y;
+    this.headOffset = wp(this.head).sub(eyes);
+    this.headRotOffset = wq(this.head);
+    for (const a of this.arms) {
+      const hq = wq(a.end), hp = wp(a.end), inv = hq.clone().invert();
+      const knuckles = wp(a.index).add(wp(a.pinkie)).multiplyScalar(0.5);
+      const finger = knuckles.clone().sub(hp).normalize();
+      const across = wp(a.index).sub(wp(a.pinkie)).projectOnPlane(finger).normalize();
+      const palm = new V3().crossVectors(finger, across).normalize().negate();   // mirrored space flips the cross product
+      if (a.palmSide > 0) palm.negate();
+      const handLook = lookRot(finger.clone().applyQuaternion(inv), palm.clone().applyQuaternion(inv));
+      const pr = THREE.MathUtils.degToRad(F.handPitch);
+      a.offset = lookRot(new V3(0, -Math.sin(pr), -Math.cos(pr)), new V3(a.palmSide, 0, 0)).multiply(handLook.invert());
+      a.palmDir = palm.applyQuaternion(inv);
+      a.restUpperQ = a.upper.quaternion.clone(); a.restUpperS = a.upper.scale.clone();
+      a.restLowerQ = a.lower.quaternion.clone(); a.restLowerP = a.lower.position.clone(); a.restLowerS = a.lower.scale.clone();
+      a.restHandQ = a.end.quaternion.clone(); a.restHandP = a.end.position.clone();
+      a.axis = dominantAxis(a.restLowerP); a.pole = null; a.twist = 0;
+    }
+    { const a0 = this.arms[0], sL = wp(a0.upper), sR = wp(this.arms[1].upper);
+      this.reach = sL.distanceTo(wp(a0.lower)) + wp(a0.lower).distanceTo(wp(a0.end)); this.eyeToShoulder = this.eyeHeight - sL.y;
+      this.shoulderHalf = Math.abs(sL.x - sR.x) / 2; this.shoulderBack = (sL.z + sR.z) / 2 - eyes.z; }
+    this.tiltFollow = F.bodyTiltFollow;
+    this.yaw = 0; this.tilt = new Q(); this.mouth = 0; this.scream = 0; this.seed = Math.random() * 100;
+    this.faces = this.meshes.filter(m => m.morphTargetDictionary && 'MouthOpen' in m.morphTargetDictionary);
+    this.color = color;
+  }
+  setColor(hex) { this.color = hex; this.fur.userData.fur.value.set(hex); }
+  setHeadVisible(v) { for (const m of this.meshes) if (m.userData.head) m.layers.set(v ? APE_LAYER : MIRROR_ONLY); }
+  drive(headPos, headQ, hands, dt) {   // ApeAvatarDriver.LateUpdate
+    const F = APE.json.fit;
+    const f = new V3(0, 0, -1).applyQuaternion(headQ);
+    const flat = new V3(f.x, 0, f.z);
+    if (flat.lengthSq() < 0.08) { const up = new V3(0, 1, 0).applyQuaternion(headQ), sign = f.y >= 0 ? -1 : 1; flat.set(up.x * sign, 0, up.z * sign); }
+    const t = 1 - Math.exp(-F.turnSmoothing * dt);
+    let headYaw = this.yaw;
+    if (flat.lengthSq() > 1e-5) { headYaw = Math.atan2(-flat.x, -flat.z); this.yaw += deltaAngle(this.yaw, headYaw) * Math.min(1, t); }
+    const body = axisAngle(UP, this.yaw);
+    const lean = axisAngle(UP, headYaw).invert().multiply(headQ);
+    this.tilt.slerp(new Q().slerp(lean, this.tiltFollow), t);
+    const rot = body.clone().multiply(this.tilt);
+    this.root.quaternion.copy(rot); this.root.updateMatrixWorld(true);
+    this.root.position.add(headPos.clone().add(this.headOffset.clone().applyQuaternion(rot)).sub(wp(this.head)));
+    this.root.updateMatrixWorld(true);
+    setWQ(this.head, headQ.clone().multiply(this.headRotOffset));
+    this.arms.forEach((a, i) => { if (hands[i]) this.driveArm(a, hands[i], body, dt); });
+  }
+  driveArm(a, target, body, dt) {   // ApeAvatarDriver.DriveArm
+    const F = APE.json.fit;
+    a.upper.quaternion.copy(a.restUpperQ); a.upper.scale.copy(a.restUpperS);
+    a.lower.quaternion.copy(a.restLowerQ); a.lower.scale.copy(a.restLowerS); a.lower.position.copy(a.restLowerP);
+    a.end.quaternion.copy(a.restHandQ); a.end.position.copy(a.restHandP);
+    a.upper.updateMatrixWorld(true);
+    const handRot = target.quat.clone().multiply(a.offset);
+    setWQ(a.end, handRot);
+    const endP = wp(a.end);
+    const want = target.pos.clone().add(a.palmDir.clone().applyQuaternion(handRot).multiplyScalar(F.handDepth * this.root.scale.x))
+      .sub(a.surface.clone().applyMatrix4(a.end.matrixWorld).sub(endP));
+    const upP = wp(a.upper), loP = wp(a.lower);
+    const upperLen = upP.distanceTo(loP), lowerLen = loP.distanceTo(endP), dist = want.distanceTo(upP);
+    if ((upperLen + lowerLen) * 0.97 < dist) {
+      const s = THREE.MathUtils.clamp((dist - lowerLen) / Math.max(upperLen * 0.97, 1e-4), 1, F.maxStretch);
+      a.upper.scale.copy(scaleAlong(a.restUpperS, a.axis, s)); a.lower.scale.copy(scaleAlong(a.restLowerS, a.axis, 1 / s)); a.upper.updateMatrixWorld(true);
+    }
+    let p = new V3(a.sideX * 0.35, -0.6, 0.15).applyQuaternion(body).normalize();
+    const bent = p.clone().multiplyScalar(1 - F.elbowFollowsHand).sub(new V3(0, 0, -1).applyQuaternion(target.quat).multiplyScalar(F.elbowFollowsHand));
+    if (bent.lengthSq() > 1e-4) p = bent.normalize();
+    if (a.pole) p = slerpDir(a.pole, p, 1 - Math.exp(-20 * dt));
+    a.pole = p;
+    solveTwoBone(a.upper, a.lower, a.end, want, wp(a.upper).add(p));
+    const twistAxis = a.restHandP.clone().normalize();
+    const local = wq(a.lower).invert().multiply(handRot).multiply(a.restHandQ.clone().invert());
+    a.twist = unwrapA(twistAngle(local, twistAxis), a.twist);
+    setWQ(a.lower, wq(a.lower).multiply(axisAngle(twistAxis, a.twist * F.forearmTwist)));
+    if (!a.upper.scale.equals(a.restUpperS)) {
+      for (let i = 0; i < 4; i++) {
+        const lp = wp(a.lower), cur = wp(a.end).sub(lp);
+        if (cur.lengthSq() < 1e-8) break;
+        const toWant = want.clone().sub(lp), wantSq = toWant.lengthSq(); if (wantSq < 1e-8) break;
+        setWQ(a.lower, fromTo(cur, toWant).multiply(wq(a.lower)));
+        const len = wp(a.lower).distanceTo(wp(a.end));
+        if (len > 1e-4) { a.lower.scale.copy(scaleAlong(a.lower.scale, a.axis, Math.sqrt(wantSq) / len)); a.lower.updateMatrixWorld(true); }
+      }
+    }
+    setWQ(a.end, handRot); setWP(a.end, want);
+  }
+  face(level, dt) {   // ApeFace: talk opens the mouth (with a wobble), loud is a scream
+    const screamFrom = 0.7;
+    let talk = level / screamFrom;
+    talk = talk > 0.05 ? talk * (0.7 + 0.3 * noise1(clock.t * 11, this.seed) * 1.6) : 0;
+    const screamT = THREE.MathUtils.clamp((level - screamFrom) / (1 - screamFrom), 0, 1);
+    this.mouth = moveTowards(this.mouth, THREE.MathUtils.clamp(talk, 0, 1), dt * (talk <= this.mouth ? 9 : 14));
+    this.scream = moveTowards(this.scream, screamT, dt * (screamT <= this.scream ? 4.5 : 14));
+    const jitter = this.scream > 0.01 ? this.scream * 0.16 * (2 * noise1(clock.t * 34, this.seed + 11) - 1) : 0;
+    const screamW = THREE.MathUtils.clamp(jitter + this.scream, 0, 1), mouthW = this.mouth * (1 - this.scream);
+    for (const m of this.faces) {
+      m.morphTargetInfluences[m.morphTargetDictionary.MouthOpen] = mouthW;
+      if ('Scream' in m.morphTargetDictionary) m.morphTargetInfluences[m.morphTargetDictionary.Scream] = screamW;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// sound: the jump "hit" is embedded; the footstep is the game's audio/Footstep.ogg if the asset folder has it
+// ---------------------------------------------------------------------------------------------------------------
+let actx = null; const sounds = {};
+function audioInit() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return; }
+  const hit = Uint8Array.from(atob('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OFPO2JXR06oZrQk8y+sKGcqGsr2U5S4upVDTOoW4RGlUMYEJwNTxUlSFSGCIVP8kQqQwlcULkTSFmyFyJqYVRIpoRSZIiZFSK41vtXaRIpSajkUkW/9UKipFKNS8aj/calGMpS/94shQoaRNStDKlmrQkrlkLP8ZSRIkLNxjFZFL/qs5/////////////////////////////////////////////////////////////////////////v//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////+5BgsQAG/2ZJ4e9LYAAACXAAAAEAAAEuAAAAIAAAJcAAAAT//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/+5BA/4AL6ABLgAAACAAACXAAAAEAAAEuAAAAIAAAJcAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='), c => c.charCodeAt(0)).buffer;
+  actx.decodeAudioData(hit).then(b => { sounds.hit = b; }).catch(() => { });
+  fetch(ASSET_BASE + 'audio/Footstep.ogg').then(r => r.ok ? r.arrayBuffer() : Promise.reject()).then(b => actx.decodeAudioData(b)).then(b => { sounds.step = b; }).catch(() => { });
+}
+function play(name, vol = 1, rate = 1) {
+  const b = sounds[name]; if (!actx || !b) return;
+  const s = actx.createBufferSource(), g = actx.createGain(); s.buffer = b; s.playbackRate.value = rate; g.gain.value = vol;
+  s.connect(g).connect(actx.destination); s.start();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// player: ported from the game's PC walk sim (walkSimStep / walkAnimate / handQuat) with the world replaced by a floor at y = 0
+// ---------------------------------------------------------------------------------------------------------------
+const GRAVITY = 7.6;
+const keys = new Set();
+let yaw = 0, pitch = 0, thirdPerson = true, camDist = 3, jumpQueued = false;
+const rig = { position: new V3() };           // your feet, on the floor
+const velocity = new V3();
+const walk = { head: 0.78, bodyYaw: 0, fresh: true, ctrlInv: null, airUntil: 0, airJumps: 0, phase: 0, moving: 0, lift: [0, 0], hand: [null, null] };
+const DOWN = new V3(0, -1, 0);
+let ape = null;
+
+const FUR = ['#ff9b3d', '#7a5230', '#2b2b2b', '#e8e8e8', '#4aa3ff', '#e0457b', '#5cd65c', '#b266ff'];
+let furIdx = 0;
+
+addEventListener('keydown', e => {
+  keys.add(e.code);
+  if (e.code === 'Space') { if (!e.repeat) jumpQueued = true; e.preventDefault(); }
+  if (e.code === 'KeyV' && !e.repeat && ape) { thirdPerson = !thirdPerson; ape.setHeadVisible(thirdPerson); }
+  if (e.code === 'KeyC' && !e.repeat && ape) { furIdx = (furIdx + 1) % FUR.length; ape.setColor(FUR[furIdx]); }
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+addEventListener('wheel', e => { camDist = THREE.MathUtils.clamp(camDist + Math.sign(e.deltaY) * 0.4, 1, 9); }, { passive: true });
+const dom = renderer.domElement;
+dom.addEventListener('contextmenu', e => e.preventDefault());
+let dragging = false;
+dom.addEventListener('mousedown', e => { audioInit(); if (e.button !== 0) return; try { dom.requestPointerLock?.()?.catch?.(() => { }); } catch { } dragging = true; });
+addEventListener('mouseup', () => { dragging = false; });
+addEventListener('mousemove', e => {
+  const locked = document.pointerLockElement === dom;
+  if (!locked && !dragging) return;
+  const k = locked ? 0.0025 : 0.005;
+  yaw -= (e.movementX || 0) * k; pitch = THREE.MathUtils.clamp(pitch - (e.movementY || 0) * k, -1.48, 1.48);
+});
+
+const headWorld = () => new V3(rig.position.x, rig.position.y + walk.head, rig.position.z);
+const headQ = new Q();
+function handQuat(i, f, palm) {   // a grip rotation that lays the ape's hand along f with its palm towards `palm`
+  if (!walk.ctrlInv) {
+    const pr = Math.PI / 3, fc = new V3(0, -Math.sin(pr), -Math.cos(pr));
+    walk.ctrlInv = [lookRot(fc, new V3(1, 0, 0)).invert(), lookRot(fc, new V3(-1, 0, 0)).invert()];
+  }
+  return lookRot(f, palm).multiply(walk.ctrlInv[i]);
+}
+const handsOut = [{ pos: new V3(), quat: new Q() }, { pos: new V3(), quat: new Q() }];
+
+function walkStep(dt) {
+  const input = {
+    x: ((keys.has('KeyD') || keys.has('ArrowRight')) ? 1 : 0) - ((keys.has('KeyA') || keys.has('ArrowLeft')) ? 1 : 0),
+    y: ((keys.has('KeyW') || keys.has('ArrowUp')) ? 1 : 0) - ((keys.has('KeyS') || keys.has('ArrowDown')) ? 1 : 0),
+    run: keys.has('ShiftLeft') || keys.has('ShiftRight'),
+  };
+  headQ.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+  ape.tiltFollow = 0.15;
+  const v = velocity, head = headWorld();
+  const camF = new V3(-Math.sin(yaw), 0, -Math.cos(yaw)), camR = new V3(Math.cos(yaw), 0, -Math.sin(yaw));
+  const mv = camF.multiplyScalar(input.y).add(camR.multiplyScalar(input.x));
+  const amt = Math.min(1, mv.length()); if (amt > 1e-3) mv.normalize();
+  const nearFloor = rig.position.y <= 0.5;                       // (the game: a ray down from the head finds the floor)
+  const grounded = nearFloor && clock.t > walk.airUntil;
+  if (grounded) walk.airJumps = 0;
+  const wish = mv.multiplyScalar((input.run ? 4.4 : 1.8) * amt);
+  const change = wish.sub(new V3(v.x, 0, v.z)), accel = (grounded ? 12 : 3) * dt;
+  if (change.length() > accel) change.setLength(accel);
+  v.x += change.x; v.z += change.z;
+  if (grounded) v.y = THREE.MathUtils.clamp((walk.head - head.y) * 10, -3, 3) + GRAVITY * dt;   // held at standing height
+  if (jumpQueued) {
+    const jumpPower = 4.3;
+    if (grounded) { v.y = jumpPower; walk.airJumps = 0; walk.airUntil = clock.t + 0.3; }
+    else if (walk.airJumps < 1) { v.y = jumpPower; walk.airJumps++; walk.airUntil = clock.t + 0.3; play('hit', 0.75, 0.96 + Math.random() * 0.08); }
+  }
+  jumpQueued = false;
+  v.y -= GRAVITY * dt;
+  rig.position.addScaledVector(v, dt);
+  if (rig.position.y < 0) { rig.position.y = 0; if (v.y < 0) v.y = 0; }
+  walkAnimate(dt, grounded);
+}
+function walkAnimate(dt, grounded) {   // the knuckle-walk: each hand plants, pushes back under you, lifts and swings ahead
+  const A0 = ape;
+  const head = headWorld(), v = velocity, hv = new V3(v.x, 0, v.z), speed = hv.length();
+  walk.bodyYaw += deltaAngle(walk.bodyYaw, yaw) * Math.min(1, dt * 8);
+  const bF = new V3(-Math.sin(walk.bodyYaw), 0, -Math.cos(walk.bodyYaw)), bR = new V3(Math.cos(walk.bodyYaw), 0, -Math.sin(walk.bodyYaw));
+  const going = grounded && speed > 0.08;
+  const stride = 0.55 + Math.min(speed, 3.5) * 0.14;
+  if (going) walk.phase += speed * dt / stride * Math.PI;
+  walk.moving = moveTowards(walk.moving, going ? 1 : 0, dt * 5);
+  const dir = speed > 0.08 ? hv.clone().divideScalar(speed) : bF.clone();
+  const swingAmp = stride / Math.PI;   // with this the planted hand stays still on the ground mid-stance
+  const reach = A0.reach * 0.97;
+  if (walk.fresh) { walk.hand = [null, null]; walk.fresh = false; }
+  for (let i = 0; i < 2; i++) {
+    const side = i ? 1 : -1, ph = walk.phase + (i ? Math.PI : 0);
+    const shoulder = head.clone().addScaledVector(bR, side * A0.shoulderHalf).addScaledVector(bF, -A0.shoulderBack).add(new V3(0, -A0.eyeToShoulder, 0));
+    let p;
+    if (grounded || clock.t > walk.airUntil + 0.6) {
+      const lift = Math.max(0, Math.cos(ph)) * (0.07 + Math.min(speed, 3.5) * 0.03) * walk.moving;
+      p = shoulder.clone().addScaledVector(bR, side * 0.06).addScaledVector(bF, A0.reach * 0.34).addScaledVector(dir, Math.sin(ph) * swingAmp * walk.moving);
+      p.y = 0 + 0.035 + lift;                                    // the floor is y = 0
+      if (lift < 0.004 && walk.lift[i] >= 0.004 && going) play('step', Math.min(0.12 + speed * 0.1, 0.45));
+      walk.lift[i] = lift;
+    } else {   // in the air: arms forward, ready to land
+      p = shoulder.clone().addScaledVector(bF, A0.reach * 0.6).addScaledVector(bR, side * 0.1).add(new V3(0, -0.12, 0));
+      walk.lift[i] = 1;
+    }
+    const arm = p.clone().sub(shoulder);
+    if (arm.length() > reach) p.copy(shoulder).add(arm.setLength(reach));   // arms keep their length
+    walk.hand[i] = walk.hand[i] ? walk.hand[i].lerp(p, 1 - Math.exp(-dt * 22)) : p.clone();
+    handsOut[i].pos.copy(walk.hand[i]);
+    handsOut[i].quat.copy(handQuat(i, bF.clone().add(new V3(0, -0.35, 0)).normalize(), DOWN));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// boot
+// ---------------------------------------------------------------------------------------------------------------
+const json = await findAssets();
+if (!json) {
+  say('Could not find ape.json.\n\nTried:\n' + [...new Set(bases)].join('\n') + '\n\nServe this folder over http (not file://) with your assets/ folder next to it,\nor open index.html?assets=https://your-host/assets/');
+  throw new Error('no assets');
+}
+try { await loadApe(json); ape = new Ape(FUR[0]); }
+catch (e) { console.error(e); say('Loaded ape.json from\n' + ASSET_BASE + '\nbut the model failed to build:\n' + (e && e.message || e)); throw e; }
+scene.add(ape.root);
+ape.setHeadVisible(true);
+$('msg').classList.add('hide');
+
+let last = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min((now - last) / 1000, 1 / 30); last = now; clock.t += dt;
+  walkStep(dt);
+  const head = headWorld();
+  ape.drive(head, headQ, handsOut, dt);
+  ape.face(keys.has('KeyE') ? 1 : keys.has('KeyQ') ? 0.45 : 0, dt);
+  if (thirdPerson) {
+    const target = head.clone().add(new V3(0, 0.12, 0));
+    const off = new V3(0, 0, camDist).applyQuaternion(headQ);
+    camera.position.copy(target).add(off);
+    if (camera.position.y < 0.12) camera.position.y = 0.12;
+    camera.lookAt(target);
+  } else {
+    camera.position.copy(head); camera.quaternion.copy(headQ);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
