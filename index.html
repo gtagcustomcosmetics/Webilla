@@ -15,7 +15,7 @@
 </head>
 <body>
 <div id="msg">Loading ape…</div>
-<div id="help">WASD walk · Shift run · Space jump (twice in the air) · mouse look (click to capture) · V first/third person · wheel zoom · C colour · hold Q talk · hold E scream</div>
+<div id="help">WASD walk · Shift run · Space jump (twice in the air) · mouse look (click to capture) · V first/third person · wheel zoom · C colour · hold Q talk · hold E scream · the mirror is straight ahead</div>
 <script type="module">
 // ---------------------------------------------------------------------------------------------------------------
 // three: your own ./vendor copy first, a CDN copy if that file isn't there
@@ -79,6 +79,57 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshBasicMaterial({ map: t }));
   floor.rotation.x = -Math.PI / 2; scene.add(floor);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// the mirror: a real planar reflection (same maths as three's Reflector addon, so no extra import is needed)
+// ---------------------------------------------------------------------------------------------------------------
+const MIRROR_W = 4, MIRROR_H = 2.6, MIRROR_POS = new V3(0, 1.45, -6);
+const mirror = (() => {
+  const target = new THREE.WebGLRenderTarget(1024, Math.round(1024 * MIRROR_H / MIRROR_W), { samples: 4 });
+  const textureMatrix = new THREE.Matrix4();
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(MIRROR_W, MIRROR_H), new THREE.ShaderMaterial({
+    uniforms: { tDiffuse: { value: target.texture }, textureMatrix: { value: textureMatrix } },
+    vertexShader: 'uniform mat4 textureMatrix; varying vec4 vUv;\nvoid main() { vUv = textureMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; varying vec4 vUv;\nvoid main() { gl_FragColor = vec4(texture2DProj(tDiffuse, vUv).rgb * vec3(0.93, 0.96, 1.0), 1.0);\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}',
+  }));
+  mesh.position.copy(MIRROR_POS);                                // faces +Z, towards where you spawn
+  scene.add(mesh);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(MIRROR_W + 0.3, MIRROR_H + 0.3, 0.12), new THREE.MeshBasicMaterial({ color: 0x2a2018 }));
+  frame.position.copy(MIRROR_POS).add(new V3(0, 0, -0.07)); scene.add(frame);
+  const legs = new THREE.Mesh(new THREE.BoxGeometry(MIRROR_W + 0.3, MIRROR_POS.y - MIRROR_H / 2 - 0.15, 0.12), new THREE.MeshBasicMaterial({ color: 0x2a2018 }));
+  legs.position.set(MIRROR_POS.x, (MIRROR_POS.y - MIRROR_H / 2 - 0.15) / 2, MIRROR_POS.z - 0.07); scene.add(legs);
+  const vcam = new THREE.PerspectiveCamera();
+  vcam.layers.enable(APE_LAYER); vcam.layers.enable(MIRROR_ONLY);    // the mirror sees your head even in first person
+  const rot = new THREE.Matrix4(), normal = new V3(), mPos = new V3(), cPos = new V3(), view = new V3(), look = new V3(), tgt = new V3();
+  const plane = new THREE.Plane(), clip = new THREE.Vector4(), qv = new THREE.Vector4();
+  function render() {
+    mesh.updateMatrixWorld(); camera.updateMatrixWorld();
+    mPos.setFromMatrixPosition(mesh.matrixWorld); cPos.setFromMatrixPosition(camera.matrixWorld);
+    rot.extractRotation(mesh.matrixWorld); normal.set(0, 0, 1).applyMatrix4(rot);
+    view.subVectors(mPos, cPos); if (view.dot(normal) > 0) return;   // behind the mirror
+    view.reflect(normal).negate().add(mPos);
+    rot.extractRotation(camera.matrixWorld);
+    look.set(0, 0, -1).applyMatrix4(rot).add(cPos);
+    tgt.subVectors(mPos, look).reflect(normal).negate().add(mPos);
+    vcam.position.copy(view); vcam.up.set(0, 1, 0).applyMatrix4(rot).reflect(normal); vcam.lookAt(tgt);
+    vcam.far = camera.far; vcam.updateMatrixWorld();
+    vcam.projectionMatrix.copy(camera.projectionMatrix);
+    plane.setFromNormalAndCoplanarPoint(normal, mPos); plane.applyMatrix4(vcam.matrixWorldInverse);
+    clip.set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
+    const pm = vcam.projectionMatrix.elements;
+    qv.x = (Math.sign(clip.x) + pm[8]) / pm[0]; qv.y = (Math.sign(clip.y) + pm[9]) / pm[5]; qv.z = -1; qv.w = (1 + pm[10]) / pm[14];
+    clip.multiplyScalar(2 / clip.dot(qv));
+    pm[2] = clip.x; pm[6] = clip.y; pm[10] = clip.z + 1 - 0.003; pm[14] = clip.w;   // oblique near plane: nothing behind the glass shows
+    textureMatrix.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+    textureMatrix.multiply(vcam.projectionMatrix).multiply(vcam.matrixWorldInverse).multiply(mesh.matrixWorld);
+    mesh.visible = false;
+    const prev = renderer.getRenderTarget(), shadow = renderer.shadowMap.autoUpdate;
+    renderer.shadowMap.autoUpdate = false; renderer.setRenderTarget(target); renderer.clear();
+    renderer.render(scene, vcam);
+    renderer.setRenderTarget(prev); renderer.shadowMap.autoUpdate = shadow; mesh.visible = true;
+  }
+  return { render };
+})();
 
 // ---------------------------------------------------------------------------------------------------------------
 // the ape: ported from game.js (loadApe, Ape, solveTwoBone and the helpers they use), minus gore / cosmetics / wounds
@@ -456,6 +507,8 @@ renderer.setAnimationLoop(() => {
   } else {
     camera.position.copy(head); camera.quaternion.copy(headQ);
   }
+  camera.updateMatrixWorld();
+  mirror.render();
   renderer.render(scene, camera);
 });
 </script>
