@@ -129,9 +129,11 @@ const mirror = (() => {
     textureMatrix.multiply(vcam.projectionMatrix).multiply(vcam.matrixWorldInverse).multiply(mesh.matrixWorld);
     mesh.visible = false;
     const prev = renderer.getRenderTarget(), shadow = renderer.shadowMap.autoUpdate, xrOn = renderer.xr.enabled;
-    renderer.xr.enabled = false; renderer.shadowMap.autoUpdate = false; renderer.setRenderTarget(target); renderer.clear();
+    renderer.xr.enabled = false; renderer.shadowMap.autoUpdate = false; renderer.setRenderTarget(target);
+    renderer.state.buffers.depth.setMask(true); renderer.clear();
     renderer.render(scene, vcam);
     renderer.setRenderTarget(prev); renderer.shadowMap.autoUpdate = shadow; renderer.xr.enabled = xrOn; mesh.visible = true;
+    if (cam.viewport !== undefined) renderer.state.viewport(cam.viewport);   // VR: put this eye's viewport back, or the rest of the eye draws into the wrong rectangle (three's Reflector does the same)
   }
   mesh.onBeforeRender = (r, s, cam) => render(cam);   // once per camera: the left and right eye in VR
   return { render };
