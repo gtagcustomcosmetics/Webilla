@@ -854,13 +854,14 @@ $('msg').classList.add('hide');
 const PEEROPTS = { host: 'peerserver-fr27.onrender.com', port: 443, path: '/peerjs', secure: true };
 const ROOM = 'gilla_ape_test-' + (new URLSearchParams(location.search).get('room') || 'public').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12);
 const MAX_PLAYERS = 10, remotes = new Map();
-let peer = null, isHost = false, conns = new Set(), sendT = 0;
+let peer = null, isHost = false, conns = new Set(), sendT = 0, lobby = 0, linkTimer = 0;
+const roomId = () => lobby ? ROOM + '-' + (lobby + 1) : ROOM;
 const netInfo = document.createElement('div');
 netInfo.style.cssText = 'position:fixed;left:12px;top:10px;font-size:13px;text-shadow:0 1px 2px #000;z-index:4';
 document.body.appendChild(netInfo);
 const status = t => netInfo.textContent = t;
 function dropRemote(id) { const r = remotes.get(id); if (!r) return; scene.remove(r.ape.root); r.ape.meshes.forEach(m => m.skeleton.dispose()); remotes.delete(id); endVoice(id); }
-function rejoin(p) { if (p !== peer) return; peer = null; p.destroy(); conns.clear(); [...remotes.keys()].forEach(dropRemote); [...voices.keys()].forEach(endVoice); status('Reconnecting...'); setTimeout(join, 2000 + Math.random() * 3000); }
+function rejoin(p) { if (p !== peer) return; clearTimeout(linkTimer); peer = null; p.destroy(); conns.clear(); [...remotes.keys()].forEach(dropRemote); [...voices.keys()].forEach(endVoice); status('Reconnecting...'); setTimeout(join, 2000 + Math.random() * 3000); }
 const nums = (a, n) => Array.isArray(a) && a.length === n && a.every(Number.isFinite);
 function onState(id, d) {
   if (!d || !nums(d.h, 7) || !nums(d.l, 7) || !nums(d.r, 7) || !/^#[0-9a-f]{6}$/i.test(d.c)) return;
@@ -877,20 +878,37 @@ function wire(c) {
   c.on('open', () => { if (p !== peer) return; if (isHost && conns.size >= MAX_PLAYERS - 1) return c.close(); conns.add(c); });
   c.on('data', d => {
     if (p !== peer || !d) return;
-    const id = isHost ? c.peer : String(d.id || ROOM);   // no id = it's from the host
+    const id = isHost ? c.peer : String(d.id || roomId());   // no id = it's from the host
     if (id === p.id) return;
     onState(id, d);
     if (isHost) for (const o of conns) if (o !== c && o.open) o.send({ ...d, id });   // the host passes everyone on
   });
   c.on('close', () => { conns.delete(c); if (p !== peer) return; if (isHost) dropRemote(c.peer); else rejoin(p); });
 }
+for (const t of ['error', 'unhandledrejection']) addEventListener(t, e => { const m = e.message || e.reason?.message; if (m) errBox.textContent = 'Error: ' + m + (e.lineno ? ' (line ' + e.lineno + ')' : ''); });
+const errBox = document.body.appendChild(document.createElement('div'));
+errBox.style.cssText = 'position:fixed;left:12px;top:68px;right:12px;font-size:12px;color:#ffb0a0;text-shadow:0 1px 2px #000;z-index:6;pointer-events:none';
 function join() {
   if (!window.Peer) return status('Multiplayer library failed to load');
   status('Connecting...');
   const open = id => {
     const p = peer = new Peer(id, PEEROPTS);
     isHost = !!id;
-    p.on('open', () => { if (p !== peer) return; if (isHost) p.on('connection', wire); else wire(p.connect(ROOM)); });
+    clearTimeout(linkTimer);
+    linkTimer = setTimeout(() => rejoin(p), 75000);   // the free server can take about a minute to wake up
+    p.on('open', () => {
+      if (p !== peer) return;
+      clearTimeout(linkTimer);
+      if (isHost) return p.on('connection', wire);
+      const c = p.connect(roomId());
+      wire(c);
+      linkTimer = setTimeout(() => {   // the host never answered (asleep headset, frozen tab): use the next lobby
+        if (p !== peer || c.open) return;
+        lobby = (lobby + 1) % 5;
+        rejoin(p);
+      }, 10000);
+      c.on('open', () => clearTimeout(linkTimer));
+    });
     p.on('error', e => {
       if (p !== peer) return;
       if (e.type === 'unavailable-id') { p.destroy(); open(undefined); }   // someone already hosts: join them
@@ -899,7 +917,7 @@ function join() {
     p.on('call', call => { if (p !== peer) return; call.answer(micOut.stream); hookVoice(call.peer, call); });
     p.on('disconnected', () => { if (p === peer && !p.destroyed) p.reconnect(); });
   };
-  open(ROOM);
+  open(roomId());
 }
 // ---------- voice chat (proximity) + colour changing ----------
 const ac = new AudioContext(), micOut = ac.createMediaStreamDestination(), micGain = ac.createGain(), micAn = ac.createAnalyser(), recMix = ac.createMediaStreamDestination();
@@ -907,9 +925,14 @@ micAn.fftSize = 512; micGain.connect(micOut); micGain.connect(micAn); micGain.co
 const voices = new Map(), lvl = new Float32Array(512);
 let muted = false, micState = 'asking', myLevel = 0;
 const level = an => { an.getFloatTimeDomainData(lvl); let t = 0; for (const x of lvl) t += x * x; return Math.min(1, Math.sqrt(t / lvl.length) * 7); };
-navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
-  .then(m => { ac.createMediaStreamSource(m).connect(micGain); micState = 'ok'; paintVoice(); })
-  .catch(() => { micState = 'blocked'; paintVoice(); });
+let micWhy = '';
+function askMic() {
+  if (!navigator.mediaDevices?.getUserMedia) { micState = 'blocked'; micWhy = 'needs https'; return paintVoice(); }
+  micState = 'asking'; paintVoice();
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+    .then(m => { ac.createMediaStreamSource(m).connect(micGain); micState = 'ok'; paintVoice(); })
+    .catch(e => { micState = 'blocked'; micWhy = e.name === 'NotAllowedError' ? 'allow it in site settings' : e.name === 'NotFoundError' ? 'no mic found' : e.name; paintVoice(); });
+}
 const wake = () => { if (ac.state !== 'running') ac.resume().catch(() => { }); };
 ['pointerdown', 'keydown', 'click'].forEach(e => addEventListener(e, wake, true));
 renderer.xr.addEventListener('sessionstart', wake);
@@ -947,13 +970,15 @@ voiceBar.style.cssText = 'position:fixed;left:12px;top:32px;z-index:6;display:fl
 const uiBtn = fn => { const b = document.createElement('button'); b.style.cssText = 'padding:6px 10px;border:0;border-radius:6px;cursor:pointer;font:13px ui-monospace,monospace'; b.onclick = () => { fn(); b.blur(); }; voiceBar.appendChild(b); return b; };
 const micBtn = uiBtn(() => toggleMute()), colBtn = uiBtn(() => nextColor());
 colBtn.textContent = 'Colour (C)';
+const paintColour = () => { colBtn.style.background = FUR[furIdx]; colBtn.style.color = [2, 1].includes(furIdx) ? '#fff' : '#000'; };
 document.body.appendChild(voiceBar);
-function paintVoice() { micBtn.textContent = micState === 'blocked' ? 'Mic blocked' : micState !== 'ok' ? 'Allow mic' : muted ? 'Mic off (M)' : 'Mic on (M)'; }
-function toggleMute() { muted = !muted; micGain.gain.value = muted ? 0 : 1; paintVoice(); }
-function nextColor() { furIdx = (furIdx + 1) % FUR.length; ape.setColor(FUR[furIdx]); try { localStorage.setItem('apeColour', furIdx); } catch { } }
+function paintVoice() { micBtn.textContent = micState === 'blocked' ? 'Mic blocked: ' + micWhy + ' (tap to retry)' : micState !== 'ok' ? 'Allow mic (M)' : muted ? 'Mic off (M)' : 'Mic on (M)'; }
+function toggleMute() { if (micState !== 'ok') { wake(); return askMic(); } muted = !muted; micGain.gain.value = muted ? 0 : 1; paintVoice(); }
+function nextColor() { furIdx = (furIdx + 1) % FUR.length; ape.setColor(FUR[furIdx]); paintColour(); try { localStorage.setItem('apeColour', furIdx); } catch { } }
 try { const i = +localStorage.getItem('apeColour'); if (FUR[i]) { furIdx = i; ape.setColor(FUR[i]); } } catch { }
 addEventListener('keydown', e => { if (e.code === 'KeyM' && !e.repeat) toggleMute(); });
-paintVoice();
+paintColour();
+askMic();
 let yWas = false, bWas = false;
 function voiceButtons() {   // VR: Y (left) mutes, B (right) changes colour
   if (xrButtonY[0] && !yWas) { toggleMute(); haptic(0, 0.5, 40); }
@@ -971,7 +996,7 @@ function netTick(dt, head, hands) {
     r.ape.tiltFollow = d.v ? APE.json.fit.bodyTiltFollow : 0.15;
     r.ape.drive(r.head, r.q, r.hands, dt);
   }
-  if (peer) status((conns.size || isHost ? 'Online' : 'Connecting...') + ' · ' + (remotes.size + 1) + ' player' + (remotes.size ? 's' : ''));
+  if (peer) status((conns.size || (isHost && peer.open) ? 'Online' : 'Connecting...') + (lobby ? ' (lobby ' + (lobby + 1) + ')' : '') + ' · ' + (remotes.size + 1) + ' player' + (remotes.size ? 's' : ''));
   sendT -= dt; if (sendT > 0) return; sendT = 1 / 20;
   const pack = (v, q) => [...v.toArray(), ...q.toArray()];
   const msg = { c: ape.color, v: renderer.xr.isPresenting, h: pack(head, headQ), l: pack(hands[0].pos, hands[0].quat), r: pack(hands[1].pos, hands[1].quat) };
